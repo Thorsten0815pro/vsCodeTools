@@ -11,7 +11,10 @@
 set -euo pipefail
 
 repo_dir="${REPO_DIR:-$HOME/Repos}"
-args=(--new-window)
+# --force-user-env: ~/.bashrc & Co. laden wie beim Start ueber das Startmenue. Ohne
+# den Schalter laesst VS Code das beim Aufruf ueber 'code' weg, und Build-Tasks
+# bekommen dann evtl. einen anderen PATH (z. B. ohne icecc).
+args=(--new-window --force-user-env)
 
 usage() { sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; }
 fehler() { echo "Fehler: $*" >&2; exit 1; }
@@ -32,7 +35,9 @@ if [ ! -d "$ziel" ]; then
     [ -d "$repo_dir/$ziel" ] || fehler "Ordner nicht gefunden: $ziel (auch nicht unter $repo_dir)"
     ziel="$repo_dir/$ziel"
 fi
-ziel="$(realpath -- "$ziel")"
+# Absoluter Pfad, aber Symlinks NICHT aufloesen (kein realpath): CMake merkt sich
+# den Pfad im Build-Ordner und bricht ab, wenn er ploetzlich anders lautet.
+ziel="$(CDPATH='' cd -- "$ziel" && pwd -L)"
 
 command -v code >/dev/null || fehler "'code' ist nicht im PATH"
 exec code "${args[@]}" "$ziel"
