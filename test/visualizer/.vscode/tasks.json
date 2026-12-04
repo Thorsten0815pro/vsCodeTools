@@ -1,0 +1,32 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Konfigurieren (linux-debug)",
+      "type": "shell",
+      "command": "cmake",
+      "args": ["--preset", "linux-debug"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Bauen (linux-debug)",
+      "type": "shell",
+      "command": "cmake",
+      "args": ["--build", "--preset", "linux-debug"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "dependsOn": "Konfigurieren (linux-debug)",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "Pretty-Printer pruefen (pruefen.sh)",
+      "type": "shell",
+      "command": "bash",
+      "args": ["pruefen.sh"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "test",
+      "problemMatcher": []
+    }
+  ]
+}

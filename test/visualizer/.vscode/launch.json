@@ -1,0 +1,65 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "visualizer (std, boost) mit gdbinit.py",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/linux-debug/visualizer",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "stopAtEntry": false,
+      "externalConsole": false,
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb",
+      "preLaunchTask": "Bauen (linux-debug)",
+      "setupCommands": [
+        {
+          "description": "Pretty-Printing einschalten",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Printer aus gdbinit.py laden (relativ zum Workspace; in der Kopie wird die kopierte Datei benutzt)",
+          "text": "source ${workspaceFolder}/../../gdbinit.py",
+          "ignoreFailures": false
+        },
+        {
+          "description": "Haltepunkt auf die Zeile mit der Marke HALTEPUNKT in main() setzen",
+          "text": "source ${workspaceFolder}/haltepunkt.py",
+          "ignoreFailures": true
+        }
+      ]
+    },
+    {
+      "name": "visualizer_qt (optional, Qt5) mit gdbinit.py",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/linux-debug/visualizer_qt",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "stopAtEntry": false,
+      "externalConsole": false,
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb",
+      "preLaunchTask": "Bauen (linux-debug)",
+      "setupCommands": [
+        {
+          "description": "Pretty-Printing einschalten",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Printer aus gdbinit.py laden",
+          "text": "source ${workspaceFolder}/../../gdbinit.py",
+          "ignoreFailures": false
+        },
+        {
+          "description": "Haltepunkt auf die Zeile mit der Marke HALTEPUNKT in main() setzen",
+          "text": "source ${workspaceFolder}/haltepunkt.py",
+          "ignoreFailures": true
+        }
+      ]
+    }
+  ]
+}

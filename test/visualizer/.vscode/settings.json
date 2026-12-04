@@ -1,0 +1,14 @@
+{
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "C_Cpp.autocomplete": "disabled",
+  "C_Cpp.errorSquiggles": "disabled",
+
+  "clangd.arguments": [
+    "--compile-commands-dir=${workspaceFolder}/build/linux-debug",
+    "--pch-storage=memory",
+    "--background-index"
+  ],
+
+  "files.watcherExclude": { "**/build/**": true },
+  "search.exclude": { "**/build": true }
+}
