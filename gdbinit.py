@@ -2,12 +2,15 @@
 """GDB pretty printers."""
 
 from __future__ import print_function
+import codecs
 import contextlib
 import functools
 import glob
 import itertools
 import re
+import struct
 import sys
+import time
 import types
 import gdb
 import gdb.printing
@@ -27,6 +30,11 @@ maxdepth: int = 10
 # max children
 maxchildren: int = 50
 
+# max structs shown behind the pointers inside of one printed struct: "print"
+# of a cyclic object graph would follow every path down to gdb's max-depth (20)
+# and practically never end
+maxstructs: int = 300
+
 # automatic dereferencing of pointers and references
 deref: bool = True
 
@@ -43,6 +51,7 @@ printaddr: bool = False
 print('Options:')
 print(f'py maxdepth = {maxdepth}')
 print(f'py maxchildren = {maxchildren}')
+print(f'py maxstructs = {maxstructs}')
 print(f'py deref = {deref}')
 print(f'py deref_probe = {deref_probe}')
 print(f'py maxstrlen = {maxstrlen}')
@@ -222,7 +231,8 @@ def dereference_weak_ptr(val: gdb.Value) -> gdb.Value:
 def dereference_qweak_pointer(val: gdb.Value) -> gdb.Value:
     """Return the raw pointer contained in a QWeakPointer (None: object deleted)."""
     d = val['d']
-    if int(d) != 0 and scalar_value(d['strongref']) <= 0:
+    # strongref is -1 for a live QObject that no QSharedPointer owns (QPointer)
+    if int(d) != 0 and scalar_value(d['strongref']) == 0:
         return None
     return val['value']
 
@@ -268,8 +278,10 @@ smart_pointers = {
 def std_array_at(array: gdb.Value, n: int) -> gdb.Value:
     """Return the nth element of a std::array."""
     elem_type = array.type.template_argument(0)
-    elem_size = array.type.template_argument(1)
-    elems = array['_M_elems'].dereference().cast(elem_type.array(int(elem_size)))
+    size = int(array.type.template_argument(1))
+    if n < 0 or n >= size:
+        raise IndexError(f'index {n} out of range (size {size})')
+    elems = array['_M_elems'].dereference().cast(elem_type.array(size))
     return elems[n]
 
 
@@ -345,7 +357,7 @@ def template_name(typ: gdb.Type) -> str:
 
 def scalar_value(val: gdb.Value) -> int:
     """Return the integer value of a wrapper like QAtomicInt or std::atomic<int>."""
-    for _ in range(maxdepth):
+    for _ in range(10):  # QAtomicInt has 5 levels; independent of the option maxdepth
         typ = val.type.strip_typedefs()
         if typ.code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
             return int(val)
@@ -359,6 +371,32 @@ def scalar_value(val: gdb.Value) -> int:
 def error_text(e: Exception) -> str:
     """Return a short error text to be shown instead of a value."""
     return f'<Fehler: {e}>'
+
+
+def is_lazy_string(s) -> bool:
+    """Return whether a printer returned a gdb.LazyString (the gdb module has that name since gdb 16 only)."""
+    return type(s).__name__ == 'LazyString'
+
+
+def lazy_string_text(s) -> str:
+    """Return the text of a gdb.LazyString as gdb shows it: quoted, at most 'print elements' characters."""
+    if s.address == 0:  # empty std::string_view; value() raises for null pointers
+        return '""'
+    val = s.value()
+    if val.type.strip_typedefs().code == gdb.TYPE_CODE_PTR:  # no length: up to the terminating 0
+        if s.encoding:
+            return f'"{val.string(s.encoding, "replace")}"'
+        return val.format_string(address=False, symbols=False)
+    # only the shown part: the whole string may exceed max-value-size
+    limit = gdb.parameter('print elements') or s.length  # None: unlimited
+    rest = ''
+    if s.length > limit:
+        char = val[0]
+        val = char.address.cast(char.type.array(limit - 1).pointer()).dereference()
+        rest = '...'
+    if s.encoding:  # value() ignores it
+        return f'"{val.string(s.encoding, "replace", min(s.length, limit))}"{rest}'
+    return f'{val}{rest}'
 
 
 # current nesting depth of pp()
@@ -378,9 +416,9 @@ def pp(val: gdb.Value) -> str:
         v = gdb.default_visualizer(val)
         if v is None:
             return str(val)
-        s = v.to_string()
-        if isinstance(s, gdb.LazyString):
-            return str(s.value())
+        s = v.to_string() if hasattr(v, 'to_string') else None
+        if is_lazy_string(s):
+            return lazy_string_text(s)
         if s is None:  # printer shows children only
             return '{...}'
         return str(s)
@@ -398,29 +436,79 @@ def printer_children(val: gdb.Value):
     return itertools.islice(printer.children(), maxchildren)
 
 
+# structs expanded by struct_children() inside of the outermost one
+structs_expanded = 0
+
+# struct_children() whose current child gdb is printing, outermost first. Not
+# just all running ones: for gdb/MI many stay open after the first child.
+structs_printed = []
+
+# struct_children() which returned a child last, and that child
+last_child = None
+
+# time of the last call of nested_structs()
+last_struct_time = 0.0
+
+
+def nested_structs() -> list:
+    """Return structs_printed. Empty after a pause: a new command, gdb/MI may have left something behind."""
+    global last_struct_time
+    now = time.monotonic()
+    if now - last_struct_time > 0.5:
+        structs_printed.clear()
+    last_struct_time = now
+    return structs_printed
+
+
+def child_is_printed(val: gdb.Value):
+    """Note the struct whose child was returned last if val is that child (gdb looks for a printer for val)."""
+    global last_child
+    if last_child is None:
+        return
+    (struct_id, child), last_child = last_child, None
+    if child.type == val.type and child.address is not None and val.address is not None \
+            and int(child.address) == int(val.address):
+        nested_structs().append(struct_id)
+
+
 def struct_children(val: gdb.Value):
-    """Return an iterator to the base classes and fields of a struct value."""
+    """Return an iterator to the base classes and fields of a struct value (nothing after maxstructs structs)."""
+    global structs_expanded, last_child
     try:
         if val.type.strip_typedefs().code in (gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF):
             val = val.referenced_value()
         fields = val.type.strip_typedefs().fields()
     except Exception:
         return
-    anon = 0
-    for f in fields:
-        if not hasattr(f, 'bitpos'):  # static member
-            continue
-        try:
-            if f.is_base_class:
-                yield f.name, val.cast(f.type)
-            else:
-                name = f.name
-                if not name:  # child names must be unique (gdb/MI)
-                    anon += 1
-                    name = '<anon>' if anon == 1 else f'<anon{anon}>'
-                yield name, val[f]
-        except Exception:
-            continue
+    level = len(nested_structs())
+    if level == 0:
+        structs_expanded = 0
+    elif structs_expanded >= maxstructs:
+        return
+    structs_expanded += 1
+    struct_id = object()
+    try:
+        anon = 0
+        for f in fields:
+            if not hasattr(f, 'bitpos'):  # static member
+                continue
+            try:
+                if f.is_base_class:
+                    name, child = f.name, val.cast(f.type)
+                else:
+                    name, child = f.name, val[f]
+                    if not name:  # child names must be unique (gdb/MI)
+                        anon += 1
+                        name = '<anon>' if anon == 1 else f'<anon{anon}>'
+            except Exception:
+                continue
+            last_child = (struct_id, child)
+            yield name, child
+            del structs_printed[level:]  # the child and everything in it is done
+    finally:
+        if struct_id in structs_printed:
+            del structs_printed[structs_printed.index(struct_id):]
+        last_child = None
 
 
 def raw_children(self):
@@ -609,7 +697,10 @@ class SmartPointerPrinter:
         if self.name in ('QSharedPointer', 'QWeakPointer'):
             d = self.val['d']
             if int(d) != 0:
-                return f" (strong {scalar_value(d['strongref'])}, weak {scalar_value(d['weakref'])})"
+                strong = scalar_value(d['strongref'])
+                if strong == -1:  # QObject that no QSharedPointer owns: not a count
+                    strong = 'none'
+                return f" (strong {strong}, weak {scalar_value(d['weakref'])})"
         elif self.name in ('boost::shared_ptr', 'boost::weak_ptr'):
             pi = self.val['pn']['pi_']
             if int(pi) != 0:
@@ -632,7 +723,31 @@ class SmartPointerPrinter:
             yield 'data', self.ptr
 
 
+class UniquePtrPrinter:
+    """Pretty printer for std::unique_ptr if the one of libstdc++ fails. Same display.
+
+    The printer of GCC 11 does with gdb >= 11: "Request for member '_M_head_impl' is ambiguous"."""
+
+    def __init__(self, val: gdb.Value):
+        """Initialize."""
+        self.val = val
+        self.ptr = dereference_unique_ptr(val)
+
+    def to_string(self) -> str:
+        """Convert value to string."""
+        return f'std::unique_ptr<{self.val.type.strip_typedefs().template_argument(0)}>'
+
+    def children(self):
+        """Return the raw pointer."""
+        yield 'get()', self.ptr
+
+
 # Boost pretty printers
+
+
+def template_argument_is_ref(typ: gdb.Type) -> bool:
+    """Return whether the first template argument of a type is a reference."""
+    return typ.template_argument(0).strip_typedefs().code in (gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF)
 
 
 @trace_class
@@ -645,6 +760,10 @@ class BoostOptionalPrinter:
 
     def to_string(self) -> str:
         """Convert value to string."""
+        if template_argument_is_ref(self.val.type):  # boost::optional<T &>: a pointer
+            if int(self.val['ptr_']) == 0:
+                return '<empty>'
+            return str(self.val['ptr_'].dereference())
         if has_field(self.val, 'storage'):  # boost >= 1.87
             storage = self.val['storage']
             if storage['init_']:
@@ -659,6 +778,20 @@ class BoostOptionalPrinter:
                 return str(self.val['m_storage'].address.cast(stored_type.pointer()).dereference())
         else:
             return '<empty>'
+
+
+def used_buckets(buckets: gdb.Value, count: int, end: int = 0):
+    """Return an iterator to the indices of the buckets which contain a node (neither null nor end).
+
+    Buckets are single pointers. They are read in blocks: one gdb.Value per
+    bucket takes many seconds for a big and almost empty hash table."""
+    ptr_size = gdb.lookup_type('void').pointer().sizeof
+    for start in range(0, count, 4096):
+        n = min(4096, count - start)
+        memory = gdb.selected_inferior().read_memory(int(buckets) + start * ptr_size, n * ptr_size)
+        for i, node in enumerate(struct.unpack(f"={n}{'Q' if ptr_size == 8 else 'I'}", memory)):
+            if node not in (0, end):
+                yield start + i
 
 
 @trace_class
@@ -680,25 +813,32 @@ class BoostUnorderedMapPrinter:
         # at most maxchildren values; visited guards against cyclic node chains
         count = min(int(table['size_']), maxchildren)
         visited = set()
+        if count == 0:  # boost < 1.80: buckets_ may be null
+            return
 
-        if has_field(buckets_arr, 'buckets'):  # boost >= 1.87 (fca)
+        if has_field(buckets_arr, 'buckets'):  # boost >= 1.80 (fca)
             # bucket array with one node chain per bucket; the bucket at
             # index size_ is an always-empty sentinel
             buckets = buckets_arr['buckets']
             n = 0
-            for i in range(int(buckets_arr['size_'])):
-                if n >= count:
-                    return
+            for i in used_buckets(buckets, int(buckets_arr['size_'])):
                 node_ptr = (buckets + i).dereference()['next']
                 while int(node_ptr) != 0 and int(node_ptr) not in visited and n < count:
                     visited.add(int(node_ptr))
                     node = node_ptr.dereference()
-                    yield node['buf']['t_']
+                    buf = node['buf']
+                    if has_field(buf, 't_'):  # boost >= 1.84
+                        yield buf['t_']
+                    else:  # aligned_storage
+                        value_type = node.type.strip_typedefs().template_argument(0)
+                        yield buf.address.cast(value_type.pointer()).dereference()
                     n += 1
                     node_ptr = node['next']
+                if n >= count:
+                    return
             return
 
-        # boost < 1.87
+        # boost < 1.80
         # find types
         allocators_type = table['allocators_'].type
         node_allocator_type = allocators_type.template_argument(1)
@@ -773,6 +913,12 @@ register_boost_printers(None)
 # Qt pretty printers
 
 
+def decode_text(data: bytes, encoding: str, truncated: bool) -> str:
+    """Decode the data of a string; if truncated, an incomplete last character is dropped."""
+    text = codecs.getincrementaldecoder(encoding)('replace').decode(data, final=not truncated)
+    return text + '[...]' if truncated else text
+
+
 @trace_class
 class QStringPrinter:
     """Pretty printer for QString."""
@@ -785,6 +931,8 @@ class QStringPrinter:
         """Convert value to string."""
         d = self.val['d']
         data_len = int(d['size'])
+        if data_len < 0:  # not initialized or overwritten
+            raise gdb.error(f'invalid size {data_len}')
         truncated = False
         global maxstrlen
         if data_len > maxstrlen:
@@ -804,9 +952,7 @@ class QStringPrinter:
             ch = int((data + data_offset + offset).dereference())
             result += ch.to_bytes(2, sys.byteorder)
         encoding = 'utf-16-le' if sys.byteorder == 'little' else 'utf-16-be'
-        if truncated:
-            result += '[...]'.encode(encoding)
-        return result.decode(encoding, errors='replace')
+        return decode_text(result, encoding, truncated)
 
     def display_hint(self) -> str:
         """Return display hint (string/array/map)."""
@@ -825,6 +971,8 @@ def format_jd(jd: int) -> str:
     day = e - ((153 * m + 2) // 5) + 1
     month = m + 3 - 12 * (m // 10)
     year = 100 * b + d - 4800 + (m // 10)
+    if year <= 0:  # no year 0 (like QDate)
+        year -= 1
     return f'{day:0=2}.{month:0=2}.{year:0=4}'
 
 
@@ -850,7 +998,7 @@ class QDatePrinter:
 
 def format_ds(ds: int):
     """Convert QTimes 'ds' value to a time string."""
-    if ds >= 0:
+    if 0 <= ds < 24*60*60*1000:
         seconds = 0
         minutes = 0
         hours = 0
@@ -912,24 +1060,62 @@ class QDateTimePrinter:
         """Convert value to string."""
         d = self.val['d']
         if has_field(d, 'data') and has_field(d, 'd'):
-            # Qt >= 5.14 and Qt6: union Data { QDateTimePrivate *d; ShortData data; }
+            # Qt >= 5.8 and Qt6: union Data { QDateTimePrivate *d; ShortData data; }
             status = int(d['data']['status'])
             if status & 1:  # ShortData
                 if status & 0xe != 0xe:  # ValidityMask
                     return '<invalid datetime>'
                 msecs = int(d['data']['msecs'])
             else:
-                # QDateTimePrivate is an incomplete type in debug info
-                # (private header). shortcut: msecs is its first field
-                # after the QSharedData base, at offset sizeof(void*).
-                addr = d['d'].cast(gdb.lookup_type('char').pointer()) \
-                    + gdb.lookup_type('void').pointer().sizeof
-                msecs = int(addr.cast(gdb.lookup_type('long long').pointer()).dereference())
+                # QDateTimePrivate is an incomplete type in debug info (private header):
+                # Qt >= 5.14: int ref; int m_status; qint64 m_msecs; ...
+                # Qt < 5.14: int ref; (padding) qint64 m_msecs; int m_status; ...
+                status = int(value_at(d['d'], 4, gdb.lookup_type('unsigned int')))
+                # TimeSpecMask = TimeZone, the only spec with invalid values here; else it may be the padding
+                if status <= 0xff and status & 0x30 == 0x30 and status & 0xe != 0xe:
+                    return '<invalid datetime>'
+                msecs = int(value_at(d['d'], 8, gdb.lookup_type('long long')))
             return format_msecs(msecs)
         priv = d['d']  # older Qt: shared pointer to QDateTimePrivate
-        if has_field(priv, 'data'):  # Qt5 < 5.14
+        if has_field(priv, 'data'):  # Qt5 < 5.8
             return format_msecs(int(priv['data']['msecs']))
         return f"{pp(priv['date'])}/{pp(priv['time'])}"  # Qt4
+
+
+# Qt5 classes of at most pointer size whose values a QList keeps in its slots
+# (Q_DECLARE_TYPEINFO or Q_DECLARE_SHARED in the headers of Qt 5.15)
+qlist_inline_types = frozenset(
+    '''QBasicTimer QBitArray QBrush QByteArray QCameraViewfinderSettings QCborArray QCborMap QChar QCollator
+    QCollatorSortKey QColorSpace QColorTransform QCommandLineOption QDate QDateTime QDebug QDir
+    QDnsDomainNameRecord QDnsHostAddressRecord QDnsMailExchangeRecord QDnsServiceRecord QDnsTextRecord
+    QEasingCurve QFileInfo QFlag QFontInfo QFontMetrics QFontMetricsF QGeoAddress QGeoCircle QGeoCoordinate
+    QGeoLocation QGeoPath QGeoPolygon QGeoRectangle QGeoShape QGlyphRun QHstsPolicy QHttp2Configuration
+    QHttpPart QIcon QIncompatibleFlag QKeySequence QLocale QLowEnergyAdvertisingData
+    QLowEnergyAdvertisingParameters QLowEnergyCharacteristicData QLowEnergyConnectionParameters
+    QLowEnergyDescriptorData QLowEnergyServiceData QMimeType QNetworkAddressEntry QNetworkCacheMetaData
+    QNetworkConfiguration QNetworkCookie QNetworkDatagram QNetworkInterface QNetworkProxy QNetworkProxyQuery
+    QNetworkRequest QOcspResponse QOpenGLDebugMessage QOpenGLPixelTransferOptions QPageLayout QPageSize QPen
+    QPersistentModelIndex QPixelFormat QPlace QPoint QPointingDeviceUniqueId QProcessEnvironment QRawFont
+    QRegExp QRegularExpression QRegularExpressionMatch QRegularExpressionMatchIterator QRgba64 QSize
+    QSslCertificate QSslCertificateExtension QSslCipher QSslConfiguration QSslDiffieHellmanParameters
+    QSslEllipticCurve QSslError QSslKey QSslPreSharedKeyAuthenticator QStaticText QStorageInfo QString
+    QStringList QTextCursor QTextItem QTime QTimeZone QTouchEvent::TouchPoint QUrl QUrlQuery QVector2D
+    QVersionNumber QXmlName qfloat16'''.split())
+
+
+def qlist_inline(typ: gdb.Type) -> bool:
+    """Return whether Qt5 itself declares a type (of at most pointer size) as movable or primitive.
+
+    A QList keeps such values in its slots (QTypeInfo<T>::isStatic is false)."""
+    name = basic_typename(typ)
+    if typ.strip_typedefs().code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_INT, gdb.TYPE_CODE_BOOL,
+                                     gdb.TYPE_CODE_CHAR, gdb.TYPE_CODE_FLT):
+        return name not in ('char16_t', 'char32_t', 'wchar_t')
+    template = template_name(typ)
+    if template == 'QPair':
+        pair = typ.strip_typedefs()
+        return qlist_inline(pair.template_argument(0)) and qlist_inline(pair.template_argument(1))
+    return name in qlist_inline_types or template in ('QFlags', 'QList', 'QVector', 'QQueue', 'QStack', 'QSet')
 
 
 @trace_class
@@ -953,6 +1139,27 @@ class QListIterator:
             self.i = int(d['begin'])
         self.begin = self.i  # child names count from 0
         self.count = min(self.count, self.i + maxchildren)
+        if not self.qt6:
+            self.indirect = self.slots_are_pointers()
+
+    def slots_are_pointers(self) -> bool:
+        """Return whether the slots of a Qt5 QList point to the elements (else they contain them)."""
+        if self.element_type.sizeof > self.ptr_size:
+            return True
+        if qlist_inline(self.element_type):
+            return False
+        # Other small types (enums, structs, QMap, QHash, std::pair, ...) are behind a pointer, too, unless
+        # declared otherwise by the user. shortcut: that is not in the debug info; then the slots
+        # are hardly all valid pointers.
+        try:
+            for i in range(self.i, self.count):
+                node = self.d['array'][i]
+                if int(node) == 0 or int(node) % self.ptr_size != 0:
+                    return False
+                node.cast(self.element_type.pointer()).dereference().fetch_lazy()
+        except gdb.error:
+            return False
+        return True
 
     def __next__(self):
         """Return next value from list."""
@@ -963,9 +1170,7 @@ class QListIterator:
         if self.qt6:
             return (str(i - self.begin), (self.data + i).dereference())
         node = self.d['array'][i]
-        if self.element_type.sizeof > self.ptr_size:
-            # shortcut: movability not detectable in gdb; assumes every large
-            # element is pointer-stored (true unless Q_DECLARE_TYPEINFO Movable)
+        if self.indirect:
             elem = node.cast(self.element_type.pointer()).dereference()
         else:
             elem = node.address.cast(self.element_type.pointer()).dereference()
@@ -1099,6 +1304,8 @@ class QByteArrayPrinter:
         """Convert value to string."""
         d = self.val['d']
         size = int(d['size'])
+        if size < 0:  # not initialized or overwritten
+            raise gdb.error(f'invalid size {size}')
         if has_field(d, 'ptr'):  # Qt6: DataPointer {d, ptr, size}
             data = d['ptr']
         elif has_field(d, 'offset'):  # Qt5: QArrayData with byte offset
@@ -1106,10 +1313,7 @@ class QByteArrayPrinter:
         else:  # Qt4: inline data pointer
             data = d['data']
         result = bytes(int((data + i).dereference()) & 0xff for i in range(min(size, maxstrlen)))
-        text = result.decode('utf-8', errors='replace')
-        if size > maxstrlen:
-            text += '[...]'
-        return text
+        return decode_text(result, 'utf-8', size > maxstrlen)
 
     def display_hint(self) -> str:
         """Return display hint (string/array/map)."""
@@ -1226,9 +1430,9 @@ def qt5_hash_nodes(d: gdb.Value, count: int):
     buckets = d['buckets']
     visited = set()
     n = 0
-    for i in range(int(d['numBuckets'])):
-        if n >= count:
-            return
+    if count <= 0:
+        return
+    for i in used_buckets(buckets, int(d['numBuckets']), end):
         node = (buckets + i).dereference()
         while int(node) not in (0, end) and n < count:
             if int(node) in visited:
@@ -1237,6 +1441,8 @@ def qt5_hash_nodes(d: gdb.Value, count: int):
             yield node
             n += 1
             node = node['next']
+        if n >= count:
+            return
 
 
 def qt5_hash_key_offset(key_type: gdb.Type) -> int:
@@ -1339,17 +1545,24 @@ register_qt_printers(None)
 
 @safe_printer
 class DynamicPtrPrinter:
+    """Printer of a pointer that was cast to the dynamic type of its target (maybe another address)."""
+
     def __init__(self, val):
         self.val = val
+
     def to_string(self):
-        return f'({self.val.dynamic_type}) {int(self.val):#x}'
+        return f'({self.val.type}) {int(self.val):#x}'
 
     def children(self):
-        try:
-            obj = self.val.cast(self.val.dynamic_type).dereference()
-        except Exception:
-            return iter(())
-        return struct_children(obj)
+        return struct_children(self.val.dereference())
+
+
+def most_derived(val: gdb.Value) -> gdb.Value:
+    """Return an object cast to its dynamic type."""
+    dyn = val.dynamic_type
+    if dyn.strip_typedefs().unqualified() != val.type.strip_typedefs().unqualified():
+        return val.cast(dyn)
+    return val
 
 
 @safe_printer
@@ -1364,8 +1577,8 @@ class AddrPrinter:
 
     def to_string(self):
         s = self.printer.to_string() if hasattr(self.printer, 'to_string') else None
-        if isinstance(s, gdb.LazyString):
-            s = s.value()
+        if is_lazy_string(s):
+            s = lazy_string_text(s)
         addr = f'@{int(self.ptr):#x}'
         return addr if s is None else f'{addr}: {s}'
 
@@ -1396,6 +1609,8 @@ deref_depth = 0
 def deref_printers(val: gdb.Value):
     """Auto dereference pointers, references and typdefs."""
     global deref_depth
+    with contextlib.suppress(Exception):
+        child_is_printed(val)
     if not deref or deref_depth >= maxdepth:
         return None
     # Must never raise (see safe_printer). Without a printer of our own
@@ -1415,10 +1630,14 @@ def deref_printers(val: gdb.Value):
             if int(val) == 0:
                 return None
             target_type = typ.target().unqualified().strip_typedefs()
+            if typ.target().code == gdb.TYPE_CODE_TYPEDEF:
+                # dynamic_type does not look through a typedef (element_type of the smart pointers)
+                val = val.cast(typ.target().strip_typedefs().pointer())
             # cast to derived type (dynamic_type drops cv-qualifiers)
             dyn = val.dynamic_type
             if dyn.target().unqualified().strip_typedefs() != target_type:
-                derived = val.cast(dyn).dereference()
+                val = val.cast(dyn)
+                derived = val.dereference()
                 if deref_probe:
                     derived.fetch_lazy()  # unreadable memory: show the pointer natively
                 printer = gdb.default_visualizer(derived)
@@ -1428,10 +1647,7 @@ def deref_printers(val: gdb.Value):
                 return deref_target(val.referenced_value(), val)
             return None
         if typ.code == gdb.TYPE_CODE_REF or typ.code == gdb.TYPE_CODE_RVALUE_REF:
-            target = val.referenced_value()
-            dyn = target.dynamic_type
-            if dyn.strip_typedefs().unqualified() != target.type.strip_typedefs().unqualified():
-                target = target.cast(dyn)
+            target = most_derived(val.referenced_value())
             return deref_target(target, target.address)
         if typ.code != gdb.TYPE_CODE_STRUCT:
             return None
@@ -1445,7 +1661,10 @@ def deref_printers(val: gdb.Value):
         ptr = get_pointer(val)
         if ptr is None or int(ptr) == 0:  # expired or null
             return None
-        return deref_target(ptr.dereference(), ptr)
+        target = ptr.dereference()
+        derived = most_derived(target)
+        printer = deref_target(derived, derived.address)
+        return printer if printer is not None else deref_target(target, ptr)
     except Exception:
         return None
     finally:
@@ -1455,12 +1674,16 @@ def deref_printers(val: gdb.Value):
 deref_printers.safe = True  # harden_printers() leaves it alone
 
 
-def ensure_deref_first():
-    """Keep deref_printers the very first global printer (also after later registrations)."""
-    printers = gdb.pretty_printers
-    if deref_printers in printers and printers[0] is not deref_printers:
-        printers.remove(deref_printers)
-        printers.insert(0, deref_printers)
+def ensure_deref_first(printers: list):
+    """Keep deref_printers the very first printer of a printer list (also after later registrations).
+
+    Also of the lists of objfiles and progspaces: gdb asks them before the
+    global printers, so the libstdc++ printers of an auto-load script
+    (libstdc++.so.*-gdb.py) would show a std::shared_ptr instead of its target."""
+    if not printers or printers[0] is deref_printers or deref_printers not in gdb.pretty_printers:
+        return
+    # by name: also the function of a previous run of this file
+    printers[:] = [deref_printers] + [p for p in printers if getattr(p, '__name__', None) != 'deref_printers']
 
 
 # RailSys pretty printers
@@ -1637,6 +1860,10 @@ class UnitPrinter:
             hours = 0
             days = 0
             result = ''
+            sign = ''
+            if seconds < 0:
+                sign = '-'
+                seconds = -seconds
             if seconds >= 86400:
                 days = int(seconds / 86400)
                 seconds = seconds - days * 86400
@@ -1659,7 +1886,7 @@ class UnitPrinter:
                 if days > 0:
                     result += str(days) + 'd '
                 result += f'{hours:02}:{minutes:02}:{seconds:02}'
-            return result
+            return sign + result
         elif 'Length' in typename:
             return str(self.val['m_Value']) + ' m'
         elif 'Mass' in typename:
@@ -1925,6 +2152,12 @@ class GleisPrinter(KnotenPrinter):
         return f'{haltepunkt}-{gleisnummer}'
 
 
+def pp_meter(val: gdb.Value) -> str:
+    """Return a length as string with the unit m (UnitPrinter already appends it to a Length)."""
+    text = pp(val)
+    return text if text.endswith(' m') else f'{text}m'
+
+
 @trace_class
 class KantenPrinter:
     def __init__(self, val: gdb.Value):
@@ -1934,10 +2167,10 @@ class KantenPrinter:
         startknoten = pp(self.val['m_pStartKnoten'])
         zielknoten = pp(self.val['m_pZielKnoten'])
         try:
-            laenge = int(self.val['m_iLaenge']) # Meter
+            laenge = f"{int(self.val['m_iLaenge'])}m"
         except gdb.error:
-            laenge = pp(self.val['m_Laenge'])
-        return f'({startknoten}..{zielknoten}, {laenge}m)'
+            laenge = pp_meter(self.val['m_Laenge'])
+        return f'({startknoten}..{zielknoten}, {laenge})'
 
 
 @trace_class
@@ -1954,10 +2187,10 @@ class KantenListePrinter:
             startknoten = pp(kantenzug['m_pStartKnoten'])
             zielknoten = pp(kantenzug['m_pZielKnoten'])
         try:
-            laenge = int(self.val['m_iLaenge'])
+            laenge = f"{int(self.val['m_iLaenge'])}m"
         except gdb.error:
-            laenge = pp(self.val['m_laenge'])
-        return f'{startknoten}..{zielknoten},{laenge}m'
+            laenge = pp_meter(self.val['m_laenge'])
+        return f'{startknoten}..{zielknoten},{laenge}'
 
 @trace_class
 class BlockPrinter(KantenListePrinter):
@@ -2088,10 +2321,10 @@ class FahrwegBlockPrinter:
         else:
             sbloecke += ']'
         try:
-            laenge = int(self.val['m_iLaenge'])
+            laenge = f"{int(self.val['m_iLaenge'])}m"
         except gdb.error:
-            laenge = pp(self.val['m_dLaenge'])
-        return f'{sbloecke} {laenge}m'
+            laenge = pp_meter(self.val['m_dLaenge'])
+        return f'{sbloecke} {laenge}'
 
 
 @trace_class
@@ -2521,6 +2754,12 @@ def register_rs_printers(obj):
 register_rs_printers(None)
 
 
+# The last printer: only asked if no other one shows the value.
+fallback_printers = SafeRegexpCollectionPrettyPrinter('Fallback')
+fallback_printers.add_printer('UniquePtr', r'^std::(__\w+::)?unique_ptr<.*>$', safe_printer(UniquePtrPrinter))
+gdb.pretty_printers.append(fallback_printers)
+
+
 # deref_printers needs to be the very first printer: pointers and references
 # are resolved (to their dynamic type) before any other printer sees them.
 # register_pretty_printer() inserts at the front, so it comes last.
@@ -2545,8 +2784,8 @@ def harden_all_printers():
     for printers in lists:
         with contextlib.suppress(Exception):
             harden_printers(printers)
-    with contextlib.suppress(Exception):
-        ensure_deref_first()
+        with contextlib.suppress(Exception):
+            ensure_deref_first(printers)
 
 
 # re-source: replace the hooks of the previous run instead of adding more
